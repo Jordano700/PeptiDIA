@@ -11,8 +11,7 @@
 - [4. Dataset Preparation](#4-dataset-preparation)
 - [5. Using PeptiDIA](#5-using-peptidia)
   - [5.1 Web Interface Workflow](#51-web-interface-workflow)
-  - [5.2 Command Line Interface (CLI)](#52-command-line-interface-cli)3
-  - [5.3 Comparison Workflow](#53-comparison-workflow)
+  - [5.2 Command Line Interface (CLI)](#52-command-line-interface-cli)
 - [6. Results & Outputs](#6-results--outputs)
 - [7. Troubleshooting](#7-troubleshooting)
 - [8. Security Notes](#8-security-notes)
@@ -163,11 +162,6 @@ Start the web UI:
 ### 5.2 Command Line Interface (CLI)
 ```bash
 ./scripts/run_cli.sh
-```
-
-### 5.3 Comparison Workflow
-```bash
-./scripts/run_comparison.sh
 ```
 
 ---

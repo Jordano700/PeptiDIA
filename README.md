@@ -15,9 +15,9 @@ PeptiDIA is a machine-learning framework that recovers additional peptides from 
   <img src="assets/peptidia_methodology.svg" alt="PeptiDIA methodology" width="760"/>
 </div>
 
-PeptiDIA uses **paired fast- and long-gradient acquisitions** of the same samples. Fast-gradient runs (high throughput) are searched in DIA-NN at relaxed FDR (20% / 50%) to expose a large candidate pool, while the matched long-gradient run (1% FDR) provides high-confidence **ground-truth labels**. An **XGBoost** classifier (86 DIA-NN and engineered features, with Platt-scaled probabilities) then recovers true peptides from new fast-gradient data at a user-controlled **reference-discordance rate (RDR)**.
+PeptiDIA uses **paired fast- and long-gradient acquisitions** of the same samples. Fast-gradient runs (high throughput) are searched in DIA-NN at relaxed FDR (20% / 50%) to expose a large candidate pool, while the matched long-gradient run (1% FDR) provides high-confidence **reference labels**. An **XGBoost** classifier (86 DIA-NN and engineered features, with Platt-scaled probabilities) then recovers peptides confirmed by the long gradient from new fast-gradient data at a user-controlled **reference-discordance rate (RDR)**.
 
-The score threshold for each target RDR is chosen on the training samples only: their candidates are scored by models trained without peptides of the same family (same sequence, gene, protein group or accession, or an overlapping sequence). When a training run is benchmarked on a held-out sample, its candidates are scored the same way, so the reported gains do not come from peptides or proteins the model saw in training. This is the validation used in the paper.
+The score threshold for each target RDR is chosen on the training samples only: their candidates are scored by models trained without peptides of the same family (same sequence, gene, protein group or accession, or an overlapping sequence). When a model is tested on a held-out sample, that sample's candidates are scored the same way, so the reported gains do not come from peptides or proteins the model saw in training. This is the validation used in the paper.
 
 ## Quick Start (3 steps)
 
@@ -49,7 +49,7 @@ Launch the app (Step 3), open **Setup Mode**, and drag-and-drop your DIA-NN anal
 
 You provide DIA-NN results for:
 - **Short gradient** at 1%, 20%, and 50% FDR
-- **Long gradient** at 1% FDR (used as ground truth)
+- **Long gradient** at 1% FDR (used as the reference)
 
 ### Step 3: Run PeptiDIA
 
@@ -73,7 +73,7 @@ Opens automatically at `http://localhost:8501`
 
 | Mode | What it does |
 |------|--------------|
-| 🔧 **Setup** | Add datasets: drag-and-drop your DIA-NN `.parquet` files and set up ground-truth matching |
+| 🔧 **Setup** | Add datasets: drag-and-drop your DIA-NN `.parquet` files and match each fast run to its long-gradient reference |
 | 🎯 **Training** | Train a model on your data; results auto-save (table, feature importance, SHAP) |
 | 🚀 **Inference** | Recover peptides at your chosen RDR with the bundled **PeptiDIA Pre-trained (cross-tissue)** model or one you trained |
 
