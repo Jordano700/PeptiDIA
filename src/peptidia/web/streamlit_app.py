@@ -2020,7 +2020,7 @@ def show_training_interface():
             random_state = 42
 
         # Use optimal defaults (no UI needed)
-        calibration_method = 'isotonic'
+        calibration_method = 'sigmoid'  # Platt scaling, as in the paper
         aggregation_method = 'max'
     
     # Feature selection
@@ -2031,8 +2031,8 @@ def show_training_interface():
             "Select feature set",
             options=['peptidia', 'full'],
             index=0,
-            format_func=lambda x: '🎯 PeptiDIA (87 features)' if x == 'peptidia' else '📊 Full (extended features)',
-            help="PeptiDIA: 87 curated features with proven importance. Full: Extended set including PTM, ion mobility features.",
+            format_func=lambda x: '🎯 PeptiDIA (86 features)' if x == 'peptidia' else '📊 Full (extended features)',
+            help="PeptiDIA: 86 curated features with proven importance. Full: Extended set including PTM, ion mobility features.",
             horizontal=True
         )
 
@@ -2065,7 +2065,7 @@ def show_training_interface():
         st.markdown("---")
         st.markdown("**Custom Feature Exclusion:**")
 
-        # Define the 87 PeptiDIA features
+        # Define the PeptiDIA features (Precursor.Lib.Index is always excluded, leaving 86)
         peptidia_features = [
             # DIA-NN Quality Metrics (20)
             'GG.Q.Value', 'Q.Value', 'PEP', 'PG.Q.Value', 'PG.PEP', 'Global.Q.Value',
@@ -2119,7 +2119,7 @@ def show_training_interface():
             st.caption(f"Showing {len(all_possible_features)} PeptiDIA features")
         else:
             all_possible_features = sorted(peptidia_features + extended_features)
-            st.caption(f"Showing {len(all_possible_features)} features (87 base + {len(extended_features)} extended)")
+            st.caption(f"Showing {len(all_possible_features)} features (86 base + {len(extended_features)} extended)")
 
         # Multi-select dropdown for feature exclusion
         excluded_feature_list = st.multiselect(
@@ -4133,7 +4133,7 @@ def display_export_options(results, include_general_exports: bool = True):
             - Subsample: {config.get('xgb_params', {}).get('subsample', 0.8)}
             
             **Feature Selection:**
-            - Feature Mode: {feature_selection.get('feature_mode', 'peptidia').upper()} ({'87 features' if feature_selection.get('feature_mode', 'peptidia') == 'peptidia' else 'extended'})
+            - Feature Mode: {feature_selection.get('feature_mode', 'peptidia').upper()} ({'86 features' if feature_selection.get('feature_mode', 'peptidia') == 'peptidia' else 'extended'})
             - DIA-NN Quality Metrics: {'✅' if feature_selection.get('use_diann_quality', False) else '❌'}
             - Peptide Sequence Features: {'✅' if feature_selection.get('use_sequence_features', False) else '❌'}
             - Mass Spectrometry Features: {'✅' if feature_selection.get('use_ms_features', False) else '❌'}
@@ -5022,7 +5022,7 @@ def run_inference_analysis(selected_model, test_method, test_fdr, target_fdr_lev
             use_original_thresholds = st.sidebar.checkbox(
                 "🎯 Use Training Thresholds (Recommended)", 
                 value=True,
-                help="Use thresholds calibrated from K-fold OOF predictions on training data. These thresholds are rigorous and don't use test data for calibration."
+                help="Use the thresholds chosen at training: training candidates scored by models trained without their peptide family (gene, protein group or accession). Test data are not used."
             )
             
             # Get original training results if available

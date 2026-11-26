@@ -72,14 +72,22 @@
     "use_statistical_features": true,
     "use_library_features": true,
     "excluded_features": [
-      "source_fdr",
-      "Precursor.Lib.Index"
+      "Precursor.Lib.Index",
+      "source_fdr"
     ],
     "feature_mode": "peptidia"
   },
   "source": "Pretrained",
   "model_label": "Cross-tissue (universal)",
   "model_kind": "cross_tissue",
-  "sklearn_version": "1.5.2",
-  "xgboost_version": "3.0.2"
+  "sklearn_version": "1.6.1",
+  "xgboost_version": "3.0.2",
+  "calibration_method": "sigmoid (Platt)",
+  "threshold_rule": "training candidates beyond each run's own 1% list, 5-fold separation by peptide family; largest top-ranked set with RDR <= target",
+  "thresholds": {
+    "1.0": 0.9614487255098952,
+    "2.0": 0.957378862204195,
+    "5.0": 0.8899929767991077,
+    "10.0": 0.48299296149955745
+  }
 }

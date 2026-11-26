@@ -42,6 +42,8 @@ import json
 from typing import List, Dict, Optional, Callable, Tuple
 from .file_discovery import discover_available_files, get_files_for_method
 from .dataset_utils import get_files_for_configured_method, discover_available_files_by_dataset
+from .separation import (bare_sequence, peptide_families, family_folds, substring_overlap,
+                         select_thresholds, peptide_level, fit_score_calibrator, wrap_calibrated)
 
 warnings.filterwarnings('ignore')
 
@@ -147,7 +149,9 @@ class PeptideValidatorAPI:
         
         # Default feature selection settings to ensure internal helpers work
         # even when called outside of run_analysis (e.g., scripts using the API directly).
-        self._leakage_guard_columns = {'source_fdr'}
+        # Precursor.Lib.Index is an index into the spectral library, not a measurement
+        # of the peptide; it is excluded as in the paper (86 features).
+        self._leakage_guard_columns = {'source_fdr', 'Precursor.Lib.Index'}
 
         self.feature_selection = {
             'use_diann_quality': True,
@@ -156,7 +160,7 @@ class PeptideValidatorAPI:
             'use_statistical_features': True,
             'use_library_features': True,
             'excluded_features': list(self._leakage_guard_columns),
-            'feature_mode': 'peptidia'  # 'peptidia' (87 features) or 'full' (extended for PTM/specialized data)
+            'feature_mode': 'peptidia'  # 'peptidia' (86 features) or 'full' (extended for PTM/specialized data)
         }
 
         # DIA-NN feature groups used by Streamlit/CLI toggles.
@@ -221,9 +225,9 @@ class PeptideValidatorAPI:
 
         self.engineer_log = {'Precursor.Quantity', 'Ms1.Area'}  # Only features with non-zero importance in PeptiDIA
         self.engineer_ratios = []  # Ratio features showed zero importance
-        # Default calibration method (overridden by run_analysis)
-        self.calibration_method = 'isotonic'
-    
+        # Default score calibration (overridden by run_analysis): Platt scaling, as in the paper
+        self.calibration_method = 'sigmoid'
+
     def _detect_gpu_device(self) -> str:
         """Detect if GPU is available, fallback to CPU.
 
@@ -249,32 +253,47 @@ class PeptideValidatorAPI:
     def run_analysis(self, 
                     train_methods: List[str],
                     test_method: str,
-                    train_fdr_levels: List[int] = [1, 20, 50],
+                    train_fdr_levels: Optional[List[int]] = None,
                     test_fdr: int = 50,
-                    target_fdr_levels: List[float] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
+                    target_fdr_levels: List[float] = [1.0, 2.0, 5.0, 10.0],
                     xgb_params: Optional[Dict] = None,
                     progress_callback: Optional[Callable] = None,
                     results_dir: Optional[str] = None,
                     feature_selection: Optional[Dict] = None,
                     aggregation_method: str = 'max',
-                    calibration_method: str = 'isotonic',
-                    model_type: str = "K-Sweep XGBoost") -> Dict:
+                    calibration_method: str = 'sigmoid',
+                    model_type: str = "K-Sweep XGBoost",
+                    separate_test_peptides: bool = True,
+                    n_folds: int = 5) -> Dict:
         """
         Run complete peptide validation analysis.
-        
+
+        Follows the protocol of the paper: the score threshold for each target RDR is
+        chosen from the training samples' candidates (peptides beyond each training
+        sample's own 1% FDR list), each scored by a model trained without its peptide
+        family (gene, protein group or accession, plus overlapping sequences). With
+        separate_test_peptides=True (default), the test sample's candidates are scored
+        the same way, so the reported gains do not rely on peptides or proteins seen in
+        training. The saved model is trained on all training rows, for use on new data.
+
         Args:
             train_methods: List of methods to use for training
             test_method: Method to use for testing (holdout)
-            train_fdr_levels: FDR levels to include in training data
+            train_fdr_levels: FDR levels to include in training data (default: [test_fdr])
             test_fdr: FDR level for test data
-            target_fdr_levels: Target FDR levels for optimization
+            target_fdr_levels: Target RDR levels
             xgb_params: Optional XGBoost parameter overrides
             progress_callback: Optional callback for progress updates
             results_dir: Optional directory to save results
-            
+            calibration_method: 'sigmoid' (Platt, default) or 'isotonic'
+            separate_test_peptides: score test peptides with family-separated models
+            n_folds: number of family folds
+
         Returns:
             Dictionary containing analysis results and metadata
         """
+        if not train_fdr_levels:
+            train_fdr_levels = [test_fdr]
         
         try:
             # Ensure deterministic behavior across runs
@@ -302,11 +321,13 @@ class PeptideValidatorAPI:
             # Store calibration preference (normalize)
             try:
                 cm = str(calibration_method).strip().lower()
+                if cm in ('platt', 'logistic'):
+                    cm = 'sigmoid'
                 if cm not in ('isotonic', 'sigmoid'):
-                    cm = 'isotonic'
+                    cm = 'sigmoid'
                 self.calibration_method = cm
             except Exception:
-                self.calibration_method = 'isotonic'
+                self.calibration_method = 'sigmoid'
             
             # Setup results directory
             if results_dir is None:
@@ -368,78 +389,36 @@ class PeptideValidatorAPI:
             naive_results = self._calculate_naive_fdr_comparison(
                 test_method, test_fdr, baseline_peptides, ground_truth_peptides)
             
-            # Step 6: Train final model on ALL training data and calibrate thresholds using 3-fold CV
-            from sklearn.model_selection import StratifiedKFold
+            # Step 6: Peptide families (gene, protein group or accession) for the separation
+            # of training and test peptides
+            for frame in (train_data, test_data):
+                frame['_bare'] = frame['Modified.Sequence'].map(bare_sequence).values
+            fam = peptide_families(pd.concat([train_data, test_data], ignore_index=True))
+            for frame in (train_data, test_data):
+                frame['_family'] = frame['Modified.Sequence'].map(fam).values
 
-            # Step 6.1: Train final model on ALL training data
-            if model_type == "Legacy Ensemble":
-                update_progress("Training legacy ensemble model on all training data")
-            else:
-                update_progress("Training XGBoost model on all training data")
+            # Step 6.1-6.3: final model on all training rows, thresholds from family-separated
+            # scores of the training candidates, Platt scaling
+            update_progress("Training model on all training data and choosing thresholds")
+            model, training_features, calibrate, calibrated_thresholds, cal_rows = \
+                self._fit_model_and_thresholds(train_data, y_train, target_fdr_levels, model_type, n_folds)
 
-            model, training_features = self._train_model(train_data, y_train, model_type)
-
-            # Step 6.5: Save trained model automatically (user-friendly)
+            # Step 6.4: Save trained model automatically (user-friendly)
             update_progress("Saving trained model")
             self._save_trained_model(model, training_features, results_dir)
 
-            # Step 6.6: Calibrate thresholds using 3-fold CV on training data
-            update_progress("Calibrating thresholds using 3-fold cross-validation")
-            print(f"\n🎯 THRESHOLD CALIBRATION WITH 3-FOLD CROSS-VALIDATION")
-            print(f"  Training data: {len(train_data):,} samples")
-
-            # Use 3-fold CV to get unbiased threshold estimates
-            n_folds = 3
-            skf = StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=42)
-
-            # Store threshold estimates from each fold
-            fold_thresholds = {fdr: [] for fdr in target_fdr_levels}
-
-            for fold_idx, (train_idx, calib_idx) in enumerate(skf.split(train_data, y_train)):
-                print(f"\n  Fold {fold_idx + 1}/{n_folds}:")
-
-                # Split data for this fold
-                train_fold_data = train_data.iloc[train_idx]
-                calib_fold_data = train_data.iloc[calib_idx]
-                train_fold_labels = y_train.iloc[train_idx]
-                calib_fold_labels = y_train.iloc[calib_idx]
-
-                print(f"    Training: {len(train_fold_data):,} samples")
-                print(f"    Calibration: {len(calib_fold_data):,} samples")
-
-                # Train model on this fold's training data
-                fold_model, _ = self._train_model(train_fold_data, train_fold_labels, model_type)
-
-                # Get predictions on this fold's calibration data
-                X_calib_fold = self._make_advanced_features(calib_fold_data, training_features)
-                calib_fold_predictions = fold_model.predict_proba(X_calib_fold)[:, 1]
-
-                # Calibrate thresholds on this fold
-                fold_calibrated_thresholds = self._calibrate_thresholds_from_oof(
-                    calib_fold_data, calib_fold_predictions, calib_fold_labels.values,
-                    target_fdr_levels, aggregation_method
-                )
-
-                # Store thresholds from this fold
-                for fdr, thresh in fold_calibrated_thresholds.items():
-                    fold_thresholds[fdr].append(thresh)
-
-            # Average thresholds across all folds
-            print(f"\n📊 AVERAGING THRESHOLDS ACROSS {n_folds} FOLDS:")
-            calibrated_thresholds = {}
-            for fdr in sorted(target_fdr_levels):
-                thresholds_for_fdr = fold_thresholds[fdr]
-                avg_threshold = np.mean(thresholds_for_fdr)
-                std_threshold = np.std(thresholds_for_fdr)
-                calibrated_thresholds[fdr] = avg_threshold
-                print(f"  {fdr}% FDR: {avg_threshold:.4f} (±{std_threshold:.4f} std across folds)")
-                print(f"    Individual folds: {', '.join([f'{t:.4f}' for t in thresholds_for_fdr])}")
-            
-            # Step 7: Make predictions and apply calibrated thresholds
+            # Step 7: Score test candidates and apply the thresholds
             update_progress("Making predictions and applying calibrated thresholds")
+            if separate_test_peptides:
+                print(f"\n🧪 Scoring test candidates with {n_folds} family-separated models")
+                test_raw = self._score_separated(train_data, y_train, test_data, model_type, n_folds, seed=42)
+                test_probs = calibrate(test_raw)
+            else:
+                test_probs = None
             results, X_test = self._validate_and_optimize(
-                model, test_data, y_test, training_features, target_fdr_levels, 
-                len(baseline_peptides), aggregation_method, fixed_thresholds=calibrated_thresholds)
+                model, test_data, y_test, training_features, target_fdr_levels,
+                len(baseline_peptides), aggregation_method, fixed_thresholds=calibrated_thresholds,
+                precomputed_probs=test_probs)
             
             # Step 7.5: Update model metadata with training results for inference
             update_progress("Updating model with training results")
@@ -476,8 +455,9 @@ class PeptideValidatorAPI:
                     'additional_candidates': len(additional_peptides),
                     'training_samples_total': len(train_data),
                     'training_samples_model': len(train_data),  # Now uses all training data
-                    'calibration_samples': len(train_data) // 3,  # Each fold uses 1/3 for calibration
-                    'calibration_method': '3-fold CV',
+                    'calibration_samples': len(cal_rows),  # training candidates beyond own 1% lists
+                    'calibration_method': f'{n_folds}-fold separation by peptide family',
+                    'test_peptides_separated': bool(separate_test_peptides),
                     'test_samples': len(test_data),
                     'unique_test_peptides': test_data['Modified.Sequence'].nunique(),
                     'aggregation_method': aggregation_method,
@@ -489,7 +469,7 @@ class PeptideValidatorAPI:
                 'metadata': {
                     'analysis_timestamp': datetime.now().isoformat(),
                     'total_runtime_seconds': None,  # Will be set by caller
-                    'version': '1.0'
+                    'version': '1.1'
                 },
                 'trained_model': model,  # Store for optional saving
                 'feature_names': training_features  # Store feature names
@@ -1063,25 +1043,116 @@ class PeptideValidatorAPI:
             return calibrated_model, X_train.columns.tolist()
         
         else:
-            # K-SWEEP WINNING XGB MODEL (proven superior to ensemble)
+            # XGBoost with the published parameters, raw score. Scores are calibrated
+            # afterwards (Platt by default) on family-separated scores of the training
+            # candidates; see run_analysis.
             xgb = XGBClassifier(**self.optimal_params)
-            
-            # Apply K-sweep calibration strategy: conditional calibration based on sample sizes
-            pos_samples = int(y_train.sum())
-            neg_samples = int(len(y_train) - pos_samples)
-            feasible_splits = max(2, min(3, pos_samples, neg_samples))
-            
-            if feasible_splits >= 2:
-                # Use same calibration as K-sweep: isotonic with 3-fold CV
-                skf = StratifiedKFold(n_splits=feasible_splits, shuffle=True, random_state=42)
-                calibrated_model = CalibratedClassifierCV(xgb, method=self.calibration_method, cv=skf)
-                calibrated_model.fit(X_train, y_train)
-                return calibrated_model, X_train.columns.tolist()
-            else:
-                # Fallback to raw XGBoost if insufficient samples for calibration
-                xgb.fit(X_train, y_train)
-                return xgb, X_train.columns.tolist()
-    
+            xgb.fit(X_train, y_train)
+            return xgb, X_train.columns.tolist()
+
+    def _fit_model_and_thresholds(self, train_data: pd.DataFrame, y_train: pd.Series,
+                                  target_fdr_levels: List[float], model_type: str, n_folds: int = 5):
+        """Final model on all training rows, plus thresholds chosen as in the paper.
+
+        `train_data` must carry the '_bare' and '_family' columns. The threshold for each
+        target RDR is chosen from the training samples' candidates (each training sample's
+        own 1% list excluded), each scored by a model trained without its peptide family.
+        Scores are converted with Platt scaling (or isotonic) fitted on those separated
+        scores; the conversion is attached to the returned model.
+
+        Returns (model, training_features, calibrate, thresholds, cal_rows).
+        """
+        raw_model, training_features = self._train_model(train_data, y_train, model_type)
+
+        in_own_base = np.zeros(len(train_data), dtype=bool)
+        for method in train_data['source_method'].unique():
+            sel = (train_data['source_method'] == method).values
+            own_base = self._load_baseline_peptides(method)
+            in_own_base[sel] = train_data.loc[sel, 'Modified.Sequence'].isin(own_base).values
+        cal_rows = train_data[~in_own_base]
+        if len(cal_rows) == 0:
+            raise ValueError("No training candidates beyond the training samples' own 1% lists")
+        print(f"\n🎯 THRESHOLDS FROM TRAINING CANDIDATES ({len(cal_rows):,} rows, {n_folds} family folds)")
+        cal_raw = self._score_separated(train_data, y_train, cal_rows, model_type, n_folds, seed=43)
+        cal_pep = peptide_level(cal_rows, cal_raw, y_train[~in_own_base].values)
+
+        if model_type == "Legacy Ensemble":
+            # The ensemble is already calibrated internally; thresholds use its scores as they are
+            model = raw_model
+            calibrate = lambda s: np.asarray(s, dtype=float)
+        else:
+            calibrator = fit_score_calibrator(cal_pep['score'].values, cal_pep['label'].values,
+                                              self.calibration_method)
+            calibrate = lambda s: np.clip(calibrator.predict(np.asarray(s, dtype=float)), 0, 1)
+            # attach the calibration to the final model (a few rows of each class are needed
+            # only to initialise sklearn's wrapper; the calibrator itself is replaced)
+            idx = np.r_[np.flatnonzero(y_train.values == 1)[:100], np.flatnonzero(y_train.values == 0)[:100]]
+            X_small = self._make_advanced_features(train_data.iloc[idx], training_features)
+            model = wrap_calibrated(raw_model, calibrator, X_small, y_train.values[idx])
+
+        thresholds = {}
+        for t, cut in select_thresholds(cal_pep['label'].values, calibrate(cal_pep['score'].values),
+                                        sorted(target_fdr_levels)).items():
+            thresholds[t] = float(cut) if np.isfinite(cut) else 1.0 + 1e-9  # no set qualifies: accept none
+            print(f"  {t}% RDR -> threshold {thresholds[t]:.6f}")
+        return model, training_features, calibrate, thresholds, cal_rows
+
+    def train_for_inference(self, train_methods: List[str], train_fdr: int = 50,
+                            target_fdr_levels: List[float] = [1.0, 2.0, 5.0, 10.0],
+                            results_dir: Optional[str] = None, n_folds: int = 5,
+                            calibration_method: str = 'sigmoid',
+                            model_type: str = "K-Sweep XGBoost") -> Dict:
+        """Train a model on all given samples (no held-out test sample) for use on new data.
+
+        Thresholds are chosen as in run_analysis. Writes saved_models/ with the model,
+        its features and model_metadata.json (including the thresholds as training_results).
+        """
+        self.calibration_method = 'isotonic' if str(calibration_method).lower() == 'isotonic' else 'sigmoid'
+        if results_dir is None:
+            results_dir = f"results/TRAINED_MODEL_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        results_dir = os.path.abspath(results_dir)
+        os.makedirs(results_dir, exist_ok=True)
+        train_data, y_train = self._load_training_data(train_methods, [train_fdr], set())
+        train_data['_bare'] = train_data['Modified.Sequence'].map(bare_sequence).values
+        fam = peptide_families(train_data)
+        train_data['_family'] = train_data['Modified.Sequence'].map(fam).values
+        model, features, _, thresholds, cal_rows = self._fit_model_and_thresholds(
+            train_data, y_train, target_fdr_levels, model_type, n_folds)
+        training_results = [{'Target_FDR': t, 'Threshold': thr,
+                             'Threshold_Source': f'training candidates, {n_folds}-fold separation by peptide family'}
+                            for t, thr in sorted(thresholds.items())]
+        self._save_trained_model(model, features, results_dir, training_results=training_results)
+        return {'results_dir': results_dir, 'thresholds': thresholds, 'training_rows': len(train_data),
+                'calibration_rows': len(cal_rows), 'n_features': len(features)}
+
+    def _score_separated(self, train_data: pd.DataFrame, y_train: pd.Series, scored: pd.DataFrame,
+                         model_type: str, n_folds: int = 5, seed: int = 42) -> np.ndarray:
+        """Raw scores for `scored`, each row scored by a model trained without its peptide family.
+
+        The rows of `scored` are dealt into n_folds folds by peptide family. For each fold,
+        a model is trained on `train_data` after removing every peptide of the fold's
+        families and every peptide containing, or contained in, one of the fold's peptides
+        (modifications removed, I/L merged); this model scores only that fold.
+        """
+        out = np.full(len(scored), np.nan)
+        folds = family_folds(scored['_family'], n_folds, seed)
+        for k in range(n_folds):
+            idx = np.flatnonzero(folds == k)
+            if len(idx) == 0:
+                continue
+            part = scored.iloc[idx]
+            keep = ~train_data['_family'].isin(set(part['_family'])).values
+            fit_bare = pd.unique(train_data.loc[keep, '_bare'])
+            overlap = set(fit_bare[substring_overlap(fit_bare, pd.unique(part['_bare']))])
+            keep &= ~train_data['_bare'].isin(overlap).values
+            fit_y = y_train[keep]
+            if fit_y.nunique() < 2:
+                raise ValueError(f"Fold {k + 1}: training rows left after separation contain one class only")
+            fold_model, cols = self._train_model(train_data[keep], fit_y, model_type)
+            out[idx] = fold_model.predict_proba(self._make_advanced_features(part, cols))[:, 1]
+            print(f"    Fold {k + 1}/{n_folds}: {keep.sum():,} training rows, {len(idx):,} rows scored")
+        return out
+
     def _save_trained_model(self, model, training_features, results_dir, training_results=None):
         """Save trained model and feature information for later inference."""
         import joblib
@@ -1471,7 +1542,8 @@ class PeptideValidatorAPI:
     def _validate_and_optimize(self, model, test_data: pd.DataFrame, y_test: pd.Series, 
                               training_features: List[str], target_fdr_levels: List[float], 
                               baseline_count: int, aggregation_method: str = 'max',
-                              fixed_thresholds: Optional[Dict[float, float]] = None) -> Tuple[List[Dict], pd.DataFrame]:
+                              fixed_thresholds: Optional[Dict[float, float]] = None,
+                              precomputed_probs: Optional[np.ndarray] = None) -> Tuple[List[Dict], pd.DataFrame]:
         """
         Validate additional peptides using thresholds from training (OOF) or optimize on test.
         
@@ -1491,8 +1563,11 @@ class PeptideValidatorAPI:
         # Create test features (on all rows for training)
         X_test = self._make_advanced_features(test_data, training_features)
         
-        # Make predictions on all rows
-        test_probs = model.predict_proba(X_test)[:, 1]
+        # Make predictions on all rows (or use scores from family-separated models)
+        if precomputed_probs is not None:
+            test_probs = np.asarray(precomputed_probs, dtype=float)
+        else:
+            test_probs = model.predict_proba(X_test)[:, 1]
         print(f"  Generated {len(test_probs):,} row-level predictions")
         
         # CRITICAL FIX: Aggregate predictions by peptide
@@ -1795,6 +1870,12 @@ class PeptideValidatorAPI:
             # Heuristic: XGBClassifier exposes 'classes_' only after fit
             return is_xgb(est) and hasattr(est, 'classes_')
 
+        def unfreeze(est):
+            # sklearn's FrozenEstimator (used to attach Platt scaling to a fitted model)
+            while est is not None and est.__class__.__name__ == 'FrozenEstimator':
+                est = getattr(est, 'estimator', None)
+            return est
+
         # Try direct
         if is_fitted_xgb(model):
             return model
@@ -1803,7 +1884,7 @@ class PeptideValidatorAPI:
         if hasattr(model, 'calibrated_classifiers_') and isinstance(model.calibrated_classifiers_, (list, tuple)):
             for cc in model.calibrated_classifiers_:
                 for attr in ('base_estimator', 'estimator'):
-                    be = getattr(cc, attr, None)
+                    be = unfreeze(getattr(cc, attr, None))
                     if be is None:
                         continue
                     # Direct fitted XGB
@@ -1835,7 +1916,7 @@ class PeptideValidatorAPI:
 
         # CalibratedClassifierCV: unwrap base_estimator / estimator
         for attr in ('base_estimator', 'estimator'):
-            be = getattr(model, attr, None)
+            be = unfreeze(getattr(model, attr, None))
             if be is None:
                 continue
             if is_fitted_xgb(be):
@@ -2037,15 +2118,15 @@ class PeptideValidatorAPI:
 # Convenience function for direct API usage
 def run_peptide_validation(train_methods: List[str],
                           test_method: str,
-                          train_fdr_levels: List[int] = [1, 20, 50],
+                          train_fdr_levels: Optional[List[int]] = None,
                           test_fdr: int = 50,
-                          target_fdr_levels: List[float] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
+                          target_fdr_levels: List[float] = [1.0, 2.0, 5.0, 10.0],
                           xgb_params: Optional[Dict] = None,
                           progress_callback: Optional[Callable] = None,
                           results_dir: Optional[str] = None,
                           feature_selection: Optional[Dict] = None,
                           aggregation_method: str = 'max',
-                          calibration_method: str = 'isotonic',
+                          calibration_method: str = 'sigmoid',
                           model_type: str = "K-Sweep XGBoost") -> Dict:
     """
     Convenience function to run peptide validation analysis.

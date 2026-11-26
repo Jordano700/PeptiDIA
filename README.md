@@ -15,7 +15,9 @@ PeptiDIA is a machine-learning framework that recovers additional peptides from 
   <img src="assets/peptidia_methodology.svg" alt="PeptiDIA methodology" width="760"/>
 </div>
 
-PeptiDIA uses **paired fast- and long-gradient acquisitions** of the same samples. Fast-gradient runs (high throughput) are searched in DIA-NN at relaxed FDR (20% / 50%) to expose a large candidate pool, while the matched long-gradient run (1% FDR) provides high-confidence **ground-truth labels**. An **XGBoost** classifier (86 DIA-NN and engineered features, with isotonic-calibrated probabilities) then recovers true peptides from new fast-gradient data at a user-controlled **reference-discordance rate (RDR)**.
+PeptiDIA uses **paired fast- and long-gradient acquisitions** of the same samples. Fast-gradient runs (high throughput) are searched in DIA-NN at relaxed FDR (20% / 50%) to expose a large candidate pool, while the matched long-gradient run (1% FDR) provides high-confidence **ground-truth labels**. An **XGBoost** classifier (86 DIA-NN and engineered features, with Platt-scaled probabilities) then recovers true peptides from new fast-gradient data at a user-controlled **reference-discordance rate (RDR)**.
+
+The score threshold for each target RDR is chosen on the training samples only: their candidates are scored by models trained without peptides of the same family (same sequence, gene, protein group or accession, or an overlapping sequence). When a training run is benchmarked on a held-out sample, its candidates are scored the same way, so the reported gains do not come from peptides or proteins the model saw in training. This is the validation used in the paper.
 
 ## Quick Start (3 steps)
 
@@ -93,7 +95,10 @@ For advanced users, PeptiDIA also provides a command-line interface:
 The web interface provides all functionality with a much more intuitive experience.
 
 ## Data Availability
-The mass spectrometry proteomics data (six human and murine tissues) are deposited in the MassIVE repository under accession **MSV000102018**. The source code and the pre-trained cross-tissue model are available in this repository.
+The mass spectrometry proteomics data (six human and murine tissues) are deposited in the MassIVE repository under accession **MSV000102018** (ProteomeXchange **PXD079315**). The Orbitrap Astral HeLa dilution series used in the paper is **PXD064564**. The source code and the pre-trained cross-tissue model are available in this repository.
+
+## Paper Analyses
+The scripts behind the results of the revised paper, and which figure or table each one produces, are in [`paper/R2/`](paper/R2/README.md). Changes to the tool are listed in [`CHANGELOG.md`](CHANGELOG.md).
 
 ## License
 This project is licensed under the MIT License – see the [LICENSE](LICENSE) file for details.
@@ -122,5 +127,5 @@ BibTeX format:
 - 💡 Questions? Open an issue
 
 ---
-<sub>PeptiDIA v1.0</sub>
+<sub>PeptiDIA v1.1</sub>
 

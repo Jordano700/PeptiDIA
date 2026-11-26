@@ -43,8 +43,8 @@
     "Global.PG.Q.Value",
     "Best.Fr.Mz",
     "Best.Fr.Mz.Delta",
-    "log_Precursor.Quantity",
     "log_Ms1.Area",
+    "log_Precursor.Quantity",
     "sequence_length",
     "aa_count_A",
     "aa_freq_A",
@@ -89,7 +89,29 @@
     "zscore_Ms1.Area",
     "zscore_Precursor.Quantity"
   ],
-  "save_timestamp": "2026-08-31T15:59:05.192322",
-  "model_path": "/home/jordano/PeptiDIA/models/cross_tissue_all/saved_models/trained_model.joblib",
-  "features_path": "/home/jordano/PeptiDIA/models/cross_tissue_all/saved_models/training_features.joblib"
+  "save_timestamp": "2026-11-26T14:05:46.750084",
+  "model_path": "saved_models/trained_model.joblib",
+  "features_path": "saved_models/training_features.joblib",
+  "training_results": [
+    {
+      "Target_FDR": 1.0,
+      "Threshold": 0.9614487255098952,
+      "Threshold_Source": "training candidates, 5-fold separation by peptide family"
+    },
+    {
+      "Target_FDR": 2.0,
+      "Threshold": 0.957378862204195,
+      "Threshold_Source": "training candidates, 5-fold separation by peptide family"
+    },
+    {
+      "Target_FDR": 5.0,
+      "Threshold": 0.8899929767991077,
+      "Threshold_Source": "training candidates, 5-fold separation by peptide family"
+    },
+    {
+      "Target_FDR": 10.0,
+      "Threshold": 0.48299296149955745,
+      "Threshold_Source": "training candidates, 5-fold separation by peptide family"
+    }
+  ]
 }
